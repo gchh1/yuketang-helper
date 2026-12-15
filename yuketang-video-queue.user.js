@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂刷课助手（视频队列 + 自动讨论 + 作业）
 // @namespace    https://changjiang.yuketang.cn/
-// @version      2.2.5
+// @version      2.2.11
 // @description  雨课堂视频队列、自动讨论、AI 作业和考试助手；支持 OpenAI/Responses/Anthropic/Gemini 等接口，考试默认手动交卷。
 // @author       ZCode
 // @match        https://changjiang.yuketang.cn/pro/lms/*/studycontent*
@@ -25,7 +25,7 @@
   const embedded = window.top !== window.self;
   if (embedded && !onExamHost) return;
 
-  const VERSION = '2.2.5';
+  const VERSION = '2.2.11';
   const STORAGE_PREFIX = 'ykt-video-queue-v1';
   const WORKER_NAME = 'ykt-video-queue-worker';
   const WORKER_HASH = 'ykt-video-queue';
@@ -33,6 +33,9 @@
   const CHANNEL_NAME = 'ykt-video-queue-channel';
   const SPEED = 2;
   const SUPPORTED_SPEEDS = [2];
+  const PLAYER_SPEED_CONTROL = 'xt-speedbutton, .xt_video_player_speed, [aria-label="播放速度"], [aria-label="倍速"]';
+  const PLAYER_VOLUME_CONTROL = 'xt-volumebutton, [aria-label="静音"], [aria-label="取消静音"]';
+  const DISABLED_PLAYER_CONTROL = '[hidden], [aria-disabled="true"], [disabled], .is-disabled';
   const COMPLETE_THRESHOLD = 0.999;
   const HEARTBEAT_MS = 5000;
   const STALE_MS = 45000;
@@ -246,6 +249,26 @@
 
   function storageKey(classroomId) {
     return `${STORAGE_PREFIX}:${classroomId}`;
+  }
+
+  function bindQueueMute(checkbox, classroomId, onChange) {
+    const key = `${storageKey(classroomId)}:muted`;
+    let preference = null;
+    const update = (value) => {
+      preference = value === '1' ? true : value === '0' ? false : null;
+      checkbox.checked = preference === true;
+      onChange?.(preference);
+    };
+    try { update(localStorage.getItem(key)); } catch (_) {}
+    checkbox.addEventListener('change', () => {
+      const value = checkbox.checked ? '1' : '0';
+      try { localStorage.setItem(key, value); } catch (_) {}
+      update(value);
+    });
+    window.addEventListener('storage', (event) => {
+      if (event.key === key) update(event.newValue);
+    });
+    return () => preference;
   }
 
   function loadState(classroomId) {
@@ -501,13 +524,10 @@
     return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
   }
 
-  function estimateQueueSeconds(state, durations, targetSpeed = SPEED) {
-    if (!state || !Array.isArray(state.queue) || !state.queue.length) {
+  function estimateQueueSeconds(state, durations, targetSpeed = SPEED, pending = []) {
+    if (!state || !pending.length) {
       return { seconds: 0, known: 0, estimated: 0, unknown: 0, pending: 0 };
     }
-
-    const pending = state.queue.filter((item) => !isItemDone(item));
-    if (!pending.length) return { seconds: 0, known: 0, estimated: 0, unknown: 0, pending: 0 };
 
     const baseSpeed = normalizeTargetSpeed(targetSpeed);
     const current = currentItem(state);
@@ -1886,34 +1906,39 @@
     let durationFetchPromise = null;
     let targetSpeed = SPEED;
     const durationAttempted = new Set();
+    const selectionKey = `${storageKey(coursePage.classroomId)}:excluded-videos`;
+    let excludedIds = new Set();
+    try { excludedIds = parseExcludedIds(localStorage.getItem(selectionKey)); } catch (_) {}
 
     const ui = createCoursePanel();
     const channel = createChannel();
 
+    bindQueueMute(ui.refs.muted, coursePage.classroomId);
     bindCourseEvents();
+    releaseDisconnectedQueue();
     renderCourse();
 
     if (!state) {
       refreshQueue({ automatic: true });
-    } else if (state.running && Date.now() - Number(state.heartbeatAt || 0) > STALE_MS) {
-      state.status = 'interrupted';
-      saveState(state);
-      renderCourse();
     }
 
-    if (state && state.queue.length) {
-      ensureDurations(state.queue);
-    }
+    if (state) ensureDurations(queueSelection().selected);
 
     setInterval(() => {
       if (loading) return;
       const fresh = loadState(coursePage.classroomId);
       const changed = (fresh && fresh.updatedAt) !== (state && state.updatedAt);
       if (changed) state = fresh;
+      releaseDisconnectedQueue();
       renderCourse();
     }, 2000);
 
     window.addEventListener('storage', (event) => {
+      if (event.key === selectionKey) {
+        excludedIds = parseExcludedIds(event.newValue);
+        renderCourse();
+        return;
+      }
       if (event.key !== storageKey(coursePage.classroomId)) return;
       const fresh = loadState(coursePage.classroomId);
       if (fresh) {
@@ -1933,7 +1958,63 @@
       };
     }
 
+    function releaseDisconnectedQueue() {
+      if (!state?.running || isAlive(state)) return;
+      const latest = loadState(coursePage.classroomId);
+      if (latest) state = latest;
+      if (!state.running || isAlive(state)) return;
+      state.running = false;
+      state.status = 'interrupted';
+      state.userPaused = false;
+      saveState(state);
+    }
+
+    function parseExcludedIds(raw) {
+      try {
+        const ids = JSON.parse(raw);
+        if (Array.isArray(ids)) return new Set(ids.map(String));
+      } catch (_) {}
+      return new Set();
+    }
+
+    function queueSelection() {
+      const queue = (state?.queue || []).filter((item) => !isItemDone(item));
+      const deferred = state?.deferredVideos || [];
+      const items = deferred.length
+        ? [...queue, ...deferred].sort((a, b) => a.courseOrder - b.courseOrder)
+        : queue;
+      const editable = !!state && !state.running && state.status !== 'paused';
+      const selected = editable ? items.filter((item) => !excludedIds.has(String(item.leafId))) : queue;
+      const selectedIds = new Set(selected.map((item) => String(item.leafId)));
+      const current = currentItem(state);
+      const canResume = editable && ['stopped', 'interrupted', 'error'].includes(state.status)
+        && !!current && !isItemDone(current)
+        && selected.length === queue.length && queue.every((item) => selectedIds.has(String(item.leafId)));
+      return { items, selected, selectedIds, editable, canResume };
+    }
+
+    function setVideoSelection(checked, leafId) {
+      if (loading) return;
+      state = loadState(coursePage.classroomId) || state;
+      const { items, editable } = queueSelection();
+      if (editable) {
+        for (const item of items) {
+          const id = String(item.leafId);
+          if (leafId != null && leafId !== id) continue;
+          if (checked) excludedIds.delete(id);
+          else excludedIds.add(id);
+        }
+        try { localStorage.setItem(selectionKey, JSON.stringify([...excludedIds])); } catch (_) {}
+        ensureDurations(queueSelection().selected);
+      }
+      renderCourse();
+    }
+
     function bindCourseEvents() {
+      ui.refs.queueList.addEventListener('change', (event) => {
+        const checkbox = event.target.closest('[data-video-leaf]');
+        if (checkbox) setVideoSelection(checkbox.checked, checkbox.dataset.videoLeaf);
+      });
       ui.shadow.addEventListener('click', async (event) => {
         const button = event.target.closest('[data-act]');
         if (!button) return;
@@ -1955,6 +2036,10 @@
         }
         if (action === 'primary') {
           await handlePrimary();
+          return;
+        }
+        if (action === 'select-videos' || action === 'clear-videos') {
+          setVideoSelection(action === 'select-videos');
           return;
         }
         if (action === 'stop') {
@@ -1993,12 +2078,13 @@
         durationFetchPromise = null;
         renderCourse();
 
-        const stillMissing = (state && state.queue || []).some((item) => (
+        const selected = queueSelection().selected;
+        const stillMissing = selected.some((item) => (
           !isItemDone(item)
           && !Number(durationCache[item.leafId])
           && !durationAttempted.has(item.leafId)
         ));
-        if (stillMissing) ensureDurations(state.queue);
+        if (stillMissing) ensureDurations(selected);
       });
 
       return durationFetchPromise;
@@ -2009,22 +2095,17 @@
       loading = true;
       renderCourse();
       try {
-        const data = await fetchProgressData(coursePage.classroomId);
-        const videos = extractVideos(data, coursePage.classroomId);
-        const pending = videos.filter((item) => !isItemDone(item));
-        const snapshot = {
-          videos,
-          pending,
-          total: videos.length,
-          completed: videos.length - pending.length,
-        };
-
-        state = makeFreshState(coursePage, snapshot);
+        const prepared = await scanCourse();
+        const latest = loadState(coursePage.classroomId);
+        if (latest?.running) {
+          state = latest;
+          return;
+        }
+        state = prepared;
         state.targetSpeed = targetSpeed;
-        state.speed = targetSpeed;
         saveState(state);
-        ensureDurations(state.queue);
-        if (options.manual) showMessage(`已读取课程进度：${pending.length} 个视频待看。`, 'ok');
+        ensureDurations(queueSelection().selected);
+        if (options.manual) showMessage(`已读取课程进度：${state.queue.length} 个视频待看。`, 'ok');
       } catch (error) {
         if (!state) {
           showMessage(`读取失败：${truncate(error.message, 140)}`, 'error');
@@ -2037,17 +2118,29 @@
       }
     }
 
+    async function scanCourse() {
+      const data = await fetchProgressData(coursePage.classroomId);
+      const videos = extractVideos(data, coursePage.classroomId);
+      const pending = videos.filter((item) => !isItemDone(item));
+      return makeFreshState(coursePage, {
+        pending,
+        total: videos.length,
+        completed: videos.length - pending.length,
+      });
+    }
+
     async function handlePrimary() {
       if (loading) return;
+      state = loadState(coursePage.classroomId) || state;
 
       const hasCurrent = !!(state && currentItem(state));
 
-      if (state && hasCurrent && state.status === 'attention') {
+      if (state?.running && hasCurrent && state.status === 'attention') {
         focusWorker();
         return;
       }
 
-      if (state && hasCurrent && (state.status === 'error' || state.status === 'paused' || state.userPaused)) {
+      if (hasCurrent && (state.status === 'paused' || (state.running && state.status === 'error'))) {
         resumeQueue();
         return;
       }
@@ -2061,118 +2154,105 @@
         return;
       }
 
-      if (state && ['paused', 'error', 'interrupted'].includes(state.status)) {
-        if (hasCurrent) {
-          resumeQueue();
-        } else {
-          await startFresh();
-        }
-        return;
-      }
-
-      if (state && state.status === 'stopped' && hasCurrent) {
+      const selection = queueSelection();
+      if (selection.canResume && hasCurrent) {
         resumeQueue();
         return;
       }
-
-      if (state && state.status === 'idle' && state.queue.length && Date.now() - Number(state.createdAt || 0) < 5 * 60 * 1000) {
-        startFromPreparedState();
+      if (!selection.items.length || !selection.editable) {
+        await refreshQueue({ manual: true });
         return;
       }
-
-      await startFresh();
+      if (!selection.selected.length) {
+        showMessage('请至少勾选一个视频。', 'warn');
+        return;
+      }
+      if (Date.now() - Number(state.createdAt || 0) < 5 * 60 * 1000) {
+        state = prepareSelectedQueue(state, selection.items, selection.selectedIds);
+        activateQueue();
+        const item = state.queue[0];
+        workerWindow = openWorker(withWorkerHash(item.url));
+        if (!workerWindow) showPopupBlocked(item);
+        return;
+      }
+      await startFresh(selection.selectedIds);
     }
 
-    function startFromPreparedState() {
-      if (!state || !state.queue.length) {
-        startFresh();
-        return;
-      }
-      state.index = findFirstPendingIndex(state);
-      if (state.index < 0) {
-        showMessage('待看队列为空，请点击“刷新”重新扫描。', 'warn');
-        return;
-      }
+    function prepareSelectedQueue(source, items, selectedIds) {
+      const selected = [];
+      const deferred = [];
+      items.forEach((item, courseOrder) => {
+        const target = selectedIds.has(String(item.leafId)) ? selected : deferred;
+        target.push({ ...item, courseOrder });
+      });
+      const next = makeFreshState(coursePage, {
+        pending: selected,
+        total: source.totalVideos,
+        completed: countCompleted(source),
+      });
+      next.createdAt = Math.max(next.createdAt, Number(source.createdAt || 0) + 1);
+      next.deferredVideos = deferred;
+      return next;
+    }
+
+    function activateQueue() {
       state.running = true;
       state.status = 'watching';
-      state.userPaused = false;
       state.targetSpeed = targetSpeed;
-      state.speed = targetSpeed;
-      state.startedAt = state.startedAt || Date.now();
-      state.heartbeatAt = Date.now();
-      state.workerHeartbeatAt = 0;
-      state.lastError = '';
+      state.startedAt = Date.now();
+      state.heartbeatAt = state.startedAt;
       saveState(state);
       ensureDurations(state.queue);
       renderCourse();
-
-      const item = state.queue[state.index];
-      workerWindow = openWorker(withWorkerHash(item.url));
-      if (!workerWindow) {
-        showPopupBlocked(item);
-      }
     }
 
-    async function startFresh() {
-      if (loading) return;
+    async function startFresh(selectedIds) {
       const blank = openWorker('about:blank');
       if (!blank) {
         showMessage('浏览器拦截了新标签页。请允许本站弹窗后，再点一次“开始”。', 'error');
         return;
       }
 
+      let navigated = false;
       loading = true;
       renderCourse();
       try {
-        const data = await fetchProgressData(coursePage.classroomId);
-        const videos = extractVideos(data, coursePage.classroomId);
-        const pending = videos.filter((item) => !isItemDone(item));
-        const snapshot = {
-          videos,
-          pending,
-          total: videos.length,
-          completed: videos.length - pending.length,
-        };
-
-        state = makeFreshState(coursePage, snapshot);
-        state.targetSpeed = targetSpeed;
-        state.speed = targetSpeed;
-        if (!pending.length) {
-          state.status = 'done';
-          state.completedVideos = state.totalVideos;
-          saveState(state);
-          try { blank.close(); } catch (_) {}
-          showMessage('课程中的视频都已标记为完成，没有待看队列。', 'ok');
+        const prepared = await scanCourse();
+        const latest = loadState(coursePage.classroomId);
+        if (latest?.running) {
+          state = latest;
           return;
         }
-
-        state.running = true;
-        state.status = 'watching';
-        state.startedAt = Date.now();
-        state.heartbeatAt = Date.now();
-        state.workerHeartbeatAt = 0;
-        saveState(state);
-        ensureDurations(state.queue);
-        renderCourse();
-
-        const first = pending[0];
+        state = prepareSelectedQueue(prepared, prepared.queue, selectedIds);
+        if (!state.queue.length) {
+          state = prepared;
+          saveState(state);
+          ensureDurations(queueSelection().selected);
+          showMessage('本次所选视频已无需播放。请查看更新后的待看队列。', 'ok');
+          return;
+        }
+        activateQueue();
+        const first = state.queue[0];
         try {
           blank.location.replace(withWorkerHash(first.url));
-          blank.focus();
+          navigated = true;
+          workerWindow = blank;
         } catch (_) {
-          try { blank.close(); } catch (_) {}
           showMessage('打开视频标签页失败，请重试。', 'error');
           state.running = false;
           state.status = 'error';
           state.lastError = '打开视频标签页失败';
           saveState(state);
-          renderCourse();
+        }
+        if (navigated) {
+          try { blank.focus(); } catch (_) {}
         }
       } catch (error) {
-        try { blank.close(); } catch (_) {}
-        state = state || null;
         showMessage(`读取课程进度失败：${truncate(error.message, 140)}`, 'error');
       } finally {
+        if (!navigated) {
+          try { blank.close(); } catch (_) {}
+        }
         loading = false;
         renderCourse();
       }
@@ -2182,14 +2262,14 @@
       if (!state) return;
       const item = currentItem(state);
       if (!item) {
-        startFresh();
+        refreshQueue({ manual: true });
         return;
       }
       state.running = true;
       state.status = 'watching';
       state.userPaused = false;
       state.targetSpeed = targetSpeed;
-      state.speed = targetSpeed;
+      state.speed = null;
       state.heartbeatAt = Date.now();
       state.workerHeartbeatAt = 0;
       state.lastError = '';
@@ -2230,6 +2310,7 @@
     }
 
     function handleStop() {
+      state = loadState(coursePage.classroomId) || state;
       if (!state) return;
       state.running = false;
       state.status = 'stopped';
@@ -2238,7 +2319,7 @@
       if (channel) {
         channel.postMessage({ type: 'stop', classroomId: coursePage.classroomId });
       }
-      showMessage('队列已停止。再次点击“继续观看”会从当前视频恢复。', 'warn');
+      showMessage('队列已停止。可以调整勾选，或继续当前队列。', 'warn');
       renderCourse();
     }
 
@@ -2247,13 +2328,14 @@
         targetSpeed = normalizeTargetSpeed(state.targetSpeed || targetSpeed);
       }
 
+      const selection = queueSelection();
       const pending = state ? Math.max(0, (state.totalVideos || 0) - countCompleted(state)) : null;
       ui.refs.pending.textContent = pending == null ? '—' : String(pending);
       ui.refs.total.textContent = state ? String(state.totalVideos || 0) : '—';
       ui.refs.done.textContent = state ? String(countCompleted(state)) : '—';
       ui.refs.estimateHint.textContent = `${targetSpeed.toFixed(1)}× · 含切换`;
 
-      const estimate = estimateQueueSeconds(state, durationCache, targetSpeed);
+      const estimate = estimateQueueSeconds(state, durationCache, targetSpeed, selection.selected);
       if (!state) {
         ui.refs.estimate.textContent = '—';
       } else if (!estimate.pending) {
@@ -2274,7 +2356,10 @@
 
       const item = state ? currentItem(state) : null;
       const alive = state ? isAlive(state) : false;
-      const status = getCourseStatus(state, alive);
+      const nothingSelected = selection.editable && selection.items.length && !selection.selected.length;
+      const status = !loading && nothingSelected
+        ? { text: '勾选要播放的视频后即可开始', tone: 'idle' }
+        : getCourseStatus(state, alive);
 
       ui.refs.status.textContent = status.text;
       ui.refs.dot.className = `dot ${status.tone}`;
@@ -2312,13 +2397,13 @@
       } else if (!state) {
         primary.textContent = '读取队列';
         primary.disabled = false;
-      } else if (state.status === 'error' && item) {
+      } else if (state.status === 'error' && item && !selection.editable) {
         primary.textContent = '重新打开视频页';
         primary.disabled = false;
-      } else if (state.status === 'attention' && item) {
+      } else if (state.running && state.status === 'attention' && item) {
         primary.textContent = '切换到视频页';
         primary.disabled = false;
-      } else if ((state.userPaused || state.status === 'paused') && item) {
+      } else if (state.status === 'paused' && item) {
         primary.textContent = '继续观看';
         primary.disabled = false;
       } else if (state.running && alive) {
@@ -2327,48 +2412,51 @@
       } else if (state.running && !alive) {
         primary.textContent = '重新打开视频页';
         primary.disabled = false;
-      } else if (['interrupted'].includes(state.status) && item) {
+      } else if (selection.canResume && item) {
         primary.textContent = '继续观看';
-        primary.disabled = false;
-      } else if (state.status === 'stopped' && item) {
-        primary.textContent = '继续观看';
-        primary.disabled = false;
-      } else if (state.status === 'done') {
-        primary.textContent = '重新扫描';
         primary.disabled = false;
       } else {
-        primary.textContent = state.queue.length ? '开始队列' : '重新扫描';
-        primary.disabled = false;
+        primary.textContent = selection.items.length ? '开始队列' : '重新扫描';
+        primary.disabled = !!nothingSelected;
       }
 
       refresh.disabled = loading || !!(state && state.running && alive);
-      stop.hidden = !(state && (state.running || ['paused', 'error', 'interrupted'].includes(state.status)));
+      stop.hidden = !state || selection.editable;
 
-      ui.refs.queueCount.textContent = state ? `(${state.queue.length})` : '';
-      ui.refs.queueBox.hidden = !state || !state.queue.length;
+      ui.refs.queueCount.textContent = `（已选 ${selection.selected.length} / ${selection.items.length}）`;
+      ui.refs.queueBox.hidden = !selection.items.length;
+      const canEdit = selection.editable && !loading;
+      ui.refs.editVideos.hidden = loading || selection.editable;
+      ui.refs.selectVideos.disabled = !canEdit || selection.selected.length === selection.items.length;
+      ui.refs.clearVideos.disabled = !canEdit || !selection.selected.length;
 
-      const listSignature = state
-        ? `${state.index}|${state.currentLeafId}|${state.queue.map((q) => `${q.leafId}:${q.progress}:${q.playedToEnd ? 1 : 0}`).join(',')}`
-        : 'empty';
+      const currentLeafId = selection.editable ? null : item?.leafId;
+      const listSignature = JSON.stringify([currentLeafId, selection.items.map(({ leafId, title, label, chapterName, progress }) => (
+        [leafId, title, label, chapterName, progress]
+      ))]);
       if (listSignature !== lastListSignature) {
         lastListSignature = listSignature;
-        renderQueueList();
+        renderQueueList(selection.items, currentLeafId);
+      }
+      for (const checkbox of ui.refs.queueList.querySelectorAll('[data-video-leaf]')) {
+        checkbox.checked = selection.selectedIds.has(checkbox.dataset.videoLeaf);
+        checkbox.disabled = !canEdit;
       }
     }
 
-    function renderQueueList() {
+    function renderQueueList(items, currentLeafId) {
       const list = ui.refs.queueList;
       list.textContent = '';
-      if (!state) return;
 
-      state.queue.forEach((item, index) => {
+      for (const item of items) {
         const row = document.createElement('li');
-        if (index === state.index || item.leafId === state.currentLeafId) row.classList.add('current');
-        if (isItemDone(item)) row.classList.add('done');
+        if (item.leafId === currentLeafId) row.classList.add('current');
 
-        const indexEl = document.createElement('span');
-        indexEl.className = 'idx';
-        indexEl.textContent = String(index + 1);
+        const choice = document.createElement('label');
+        choice.className = 'videoChoice';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.dataset.videoLeaf = String(item.leafId);
 
         const textEl = document.createElement('span');
         textEl.className = 'itemText';
@@ -2382,11 +2470,12 @@
 
         const progressEl = document.createElement('span');
         progressEl.className = 'itemProgress';
-        progressEl.textContent = item.playedToEnd ? '已播完' : pct(item.progress);
+        progressEl.textContent = pct(item.progress);
 
-        row.append(indexEl, textEl, progressEl);
+        choice.append(checkbox, textEl, progressEl);
+        row.appendChild(choice);
         list.appendChild(row);
-      });
+      }
     }
 
     function getCourseStatus(currentState, alive) {
@@ -2399,6 +2488,7 @@
       if (currentState.status === 'attention') {
         return { text: '视频已暂停；请切回视频页继续', tone: 'warn' };
       }
+      if (currentState.status === 'stopped') return { text: '队列已停止', tone: 'idle' };
       if (currentState.userPaused || currentState.status === 'paused') {
         return { text: '已暂停', tone: 'warn' };
       }
@@ -2410,8 +2500,7 @@
       if (currentState.running && !alive) {
         return { text: '视频标签页未连接（可能已关闭）', tone: 'warn' };
       }
-      if (currentState.status === 'stopped') return { text: '队列已停止', tone: 'idle' };
-      if (currentState.status === 'done') return { text: '队列完成', tone: 'active' };
+      if (currentState.status === 'done') return { text: '本次队列已完成', tone: 'active' };
       if (currentState.status === 'interrupted') return { text: '上次的视频标签页已断开', tone: 'warn' };
       return { text: '等待开始', tone: 'idle' };
     }
@@ -2462,7 +2551,7 @@
       currentTitle: '',
       currentTime: 0,
       duration: 0,
-      speed: SPEED,
+      speed: null,
       targetSpeed: SPEED,
       serverProgress: 0,
       userPaused: false,
@@ -2471,10 +2560,6 @@
       workerHeartbeatAt: 0,
       lastError: '',
     };
-  }
-
-  function findFirstPendingIndex(state) {
-    return state.queue.findIndex((item) => !isItemDone(item));
   }
 
   function currentItem(state) {
@@ -2493,6 +2578,116 @@
   // ---------------------------------------------------------------------------
   // Video worker page
   // ---------------------------------------------------------------------------
+
+  function findPlayerControl(media, selector) {
+    for (let root = media.parentElement; root && root !== document.body; root = root.parentElement) {
+      const controls = Array.from(root.querySelectorAll(selector)).filter((element) => !element.parentElement?.closest(selector));
+      if (!controls.length) continue;
+      return controls.length === 1 ? controls[0] : null;
+    }
+    return null;
+  }
+
+  function playerSpeedOption(control, rate) {
+    if (!control || control.closest(DISABLED_PLAYER_CONTROL)) return null;
+
+    const menu = control.querySelector('xt-speedlist, [role="menu"], ul') || control;
+    const options = menu.querySelectorAll('li, xt-button, button, [role="menuitemradio"], [data-speed], [keyt]');
+    const match = Array.from(options).find((element) => {
+      if (element.closest(DISABLED_PLAYER_CONTROL)) return false;
+      const marker = element.getAttribute('data-speed') || element.getAttribute('keyt');
+      if (marker) return Number(marker) === rate;
+      const label = cleanText(element.textContent).normalize('NFKC').match(/^(\d+(?:\.\d+)?)\s*(?:x|×|倍)$/i);
+      return label && Number(label[1]) === rate;
+    });
+    if (!match) return null;
+    const option = match.matches('[data-speed], [keyt]') ? match : (match.querySelector('xt-button, button, [role="menuitemradio"]') || match);
+    return option.closest(DISABLED_PLAYER_CONTROL) ? null : option;
+  }
+
+  function dispatchPlayerMouseEvent(element, type, rect) {
+    const options = {
+      bubbles: true, cancelable: true,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height * (type === 'mouseover' ? 0.75 : 0.5),
+      buttons: type === 'mousedown' ? 1 : 0,
+    };
+    let event;
+    try {
+      event = new MouseEvent(type, { ...options, view: element.ownerDocument.defaultView });
+    } catch (_) {
+      event = new MouseEvent(type, options);
+    }
+    element.dispatchEvent(event);
+  }
+
+  function selectPlayerSpeed(media, rate, useNativeClick) {
+    const control = findPlayerControl(media, PLAYER_SPEED_CONTROL);
+    if (!control || control.closest(DISABLED_PLAYER_CONTROL)) return 'control-unavailable';
+    const value = control.querySelector('xt-speedvalue, .xt_video_player_common_value') || control;
+    const controlRect = value.getBoundingClientRect();
+    try {
+      dispatchPlayerMouseEvent(value, 'mouseover', controlRect);
+      dispatchPlayerMouseEvent(value, 'mousemove', controlRect);
+    } catch (_) {}
+    const option = playerSpeedOption(control, rate);
+    if (!option) return 'option-unavailable';
+
+    const hiddenMenuParts = [];
+    try {
+      // Lay out a CSS-collapsed menu while activating its original option.
+      for (let menu = option.parentElement; menu && menu !== control; menu = menu.parentElement) {
+        if (getComputedStyle(menu).display !== 'none') continue;
+        hiddenMenuParts.push({ menu, display: menu.style.getPropertyValue('display'), priority: menu.style.getPropertyPriority('display') });
+        menu.style.setProperty('display', 'block', 'important');
+      }
+      const rect = option.getBoundingClientRect();
+      if (!rect.width || !rect.height) {
+        option.click();
+        return 'element-click';
+      }
+      // XtPlayer records the entry point on mouseover and expects movement inside the option.
+      dispatchPlayerMouseEvent(option, 'mouseover', rect);
+      dispatchPlayerMouseEvent(option, 'mousemove', rect);
+      if (useNativeClick) {
+        option.click();
+        return 'element-click';
+      }
+      for (const type of ['mousedown', 'mouseup', 'click']) {
+        dispatchPlayerMouseEvent(option, type, rect);
+      }
+      return 'mouse-events';
+    } catch (_) {
+      option.click();
+      return 'element-click';
+    } finally {
+      for (const { menu, display, priority } of hiddenMenuParts) {
+        if (display) menu.style.setProperty('display', display, priority);
+        else menu.style.removeProperty('display');
+      }
+    }
+  }
+
+  function playerMuteButton(media) {
+    const volume = findPlayerControl(media, PLAYER_VOLUME_CONTROL);
+    const button = volume?.matches('xt-volumebutton') ? volume.querySelector(':scope > xt-icon, button') : volume;
+    return button && !button.closest(DISABLED_PLAYER_CONTROL) ? button : null;
+  }
+
+  function playerMediaRoot(video) {
+    return video.closest('#video-box') || video.closest('.xt_video_player_container, xt-wrap, .xtplayer') || video.parentElement;
+  }
+
+  function playerMuteState(button) {
+    if (!button) return null;
+    if (button.classList.contains('xt_video_player_common_icon_muted')) return true;
+    const volume = button.closest('xt-volumebutton')?.querySelector('xt-volume, .xt_video_player_volume_value');
+    const level = cleanText(volume?.textContent).match(/^(\d+(?:\.\d+)?)\s*%$/);
+    if (level) return Number(level[1]) === 0;
+    if (button.getAttribute('aria-label') === '取消静音') return true;
+    if (button.getAttribute('aria-label') === '静音') return false;
+    return null;
+  }
 
   function initWorkerPage(videoPage) {
     try { sessionStorage.setItem(WORKER_SESSION_KEY, '1'); } catch (_) {}
@@ -2543,9 +2738,15 @@
     let lastStateWrite = 0;
     let messageTimer = null;
     let speedFailures = 0;
+    let speedAttempt = null;
+    let speedFailed = false;
+    let speedControlResult = '';
+    let lastNativeMuteAttempt = 0;
+    const audioBeforeMute = new Map();
 
     const ui = createWorkerPanel();
     const channel = createChannel();
+    const mutePreference = bindQueueMute(ui.refs.muted, videoPage.classroomId, applyMute);
 
     state.status = 'watching';
     state.currentLeafId = item.leafId;
@@ -2565,14 +2766,13 @@
     if (channel) {
       channel.onmessage = (event) => {
         if (!event.data || event.data.classroomId !== videoPage.classroomId) return;
-        if (event.data.type === 'stop') stopByExternalRequest();
+        if (event.data.type === 'stop' && !hasActiveWorkerQueue()) stopByExternalRequest();
       };
     }
 
     window.addEventListener('storage', (event) => {
       if (event.key !== storageKey(videoPage.classroomId)) return;
-      const fresh = loadState(videoPage.classroomId);
-      if (fresh && !fresh.running && state.running && !stopped) {
+      if (state.running && !stopped && !hasActiveWorkerQueue()) {
         stopByExternalRequest();
       }
     });
@@ -2590,7 +2790,15 @@
         throw new Error('超过 30 秒仍未找到播放器，请刷新页面重试');
       }
 
+      applyMute(mutePreference());
+      video.addEventListener('loadedmetadata', () => applyMute(mutePreference()));
+      const player = playerMediaRoot(video);
+      player?.addEventListener('volumechange', keepQueueMuted, true);
+      player?.addEventListener('play', keepQueueMuted, true);
       await waitForMetadata(video, 12000);
+      applyMute(mutePreference());
+      video.addEventListener('ratechange', onRateChange);
+      onRateChange();
 
       video.addEventListener('ended', () => {
         if (stopped || !state.running || state.userPaused || finishing) return;
@@ -2599,24 +2807,19 @@
       });
 
       video.addEventListener('play', () => {
+        keepQueueMuted();
         internalPause = false;
         if (attentionPaused && !isPageActive()) {
           enforceAttentionPause();
           return;
         }
         if (state.running && !state.userPaused && isPageActive()) {
-          const wasAttention = attentionPaused;
           attentionPaused = false;
           attentionReason = '';
           state.status = 'watching';
           saveWorkerState();
           scheduleCheck();
           updateWorkerUi();
-          if (wasAttention) {
-            ensureTargetSpeed()
-              .then((ok) => { if (ok) startSpeedGuard(); })
-              .catch(() => {});
-          }
         }
       });
 
@@ -2625,7 +2828,10 @@
         updateWorkerUi();
       });
       video.addEventListener('playing', () => {
+        keepQueueMuted();
         updateWorkerUi();
+        startSpeedGuard();
+        if (speedFailures < 5) ensureTargetSpeed().catch(handleFatalError);
       });
 
       window.addEventListener('focus', onWindowFocus);
@@ -2640,10 +2846,7 @@
       }
 
       await ensurePlaying();
-      const speedOk = await ensureTargetSpeed();
-      if (!speedOk) {
-        setWorkerMessage(`未能自动切换到 ${targetSpeed.toFixed(2)} 倍速，将按播放器当前速度计时。`, 'warn');
-      }
+      await ensureTargetSpeed();
 
       state.currentTime = video.currentTime || 0;
       state.duration = Number.isFinite(video.duration) ? video.duration : 0;
@@ -2652,6 +2855,53 @@
       updateWorkerUi();
       scheduleCheck();
       startSpeedGuard();
+    }
+
+    function applyMute(preference) {
+      if (!video || preference === null) return;
+      const speaker = playerMuteButton(video);
+      if (!preference) {
+        if (audioBeforeMute.size && playerMuteState(speaker) === true) {
+          try { speaker.click(); } catch (_) {}
+        }
+        for (const [media, previous] of audioBeforeMute) {
+          media.volume = previous.volume;
+          media.muted = media === video ? false : previous.muted;
+        }
+        audioBeforeMute.clear();
+        lastNativeMuteAttempt = 0;
+        return;
+      }
+
+      const player = playerMediaRoot(video);
+      const mediaElements = [video, ...(player?.querySelectorAll('audio') || [])];
+      for (const media of mediaElements) {
+        if (!audioBeforeMute.has(media)) audioBeforeMute.set(media, { volume: media.volume, muted: media.muted });
+      }
+      if (isPageActive() && playerMuteState(speaker) === false && Date.now() - lastNativeMuteAttempt >= 1000) {
+        lastNativeMuteAttempt = Date.now();
+        try { speaker.click(); } catch (_) {}
+      }
+      for (const media of mediaElements) {
+        if (!media.muted) media.muted = true;
+        if (media.volume > 0) media.volume = 0;
+      }
+    }
+
+    function keepQueueMuted() {
+      if (!stopped && state.running && mutePreference() === true) applyMute(true);
+    }
+
+    function onRateChange() {
+      if (stopped || !state.running || state.status === 'transitioning') return;
+      state.speed = video.playbackRate;
+      if (Math.abs(state.speed - targetSpeed) < 0.01) {
+        speedFailed = false;
+        speedFailures = 0;
+      }
+      saveWorkerState();
+      if (!video.paused && isPageActive()) scheduleCheck();
+      updateWorkerUi();
     }
 
     function isPageActive() {
@@ -2748,10 +2998,7 @@
         const speedOk = await ensureTargetSpeed();
         startSpeedGuard();
         scheduleCheck();
-        setWorkerMessage(
-          speedOk ? '已恢复播放。' : `已恢复播放，但未能切换到 ${targetSpeed.toFixed(2)} 倍速。`,
-          speedOk ? 'ok' : 'warn',
-        );
+        if (speedOk && canSelectSpeed()) setWorkerMessage('已恢复播放。', 'ok');
       } else {
         enterAttention('paused');
       }
@@ -2778,6 +3025,7 @@
               await resumeFromAttention();
             } else {
               await ensurePlaying();
+              await ensureTargetSpeed();
               scheduleCheck();
             }
           } else {
@@ -2805,8 +3053,16 @@
     async function waitForVideo(timeoutMs) {
       const startedAt = Date.now();
       while (Date.now() - startedAt < timeoutMs) {
-        const found = document.querySelector('video');
-        if (found) return found;
+        let largest = null;
+        let largestArea = 0;
+        for (const candidate of document.querySelectorAll('video')) {
+          const { width, height } = candidate.getBoundingClientRect();
+          const area = width * height;
+          if (area <= largestArea || getComputedStyle(candidate).visibility !== 'visible') continue;
+          largest = candidate;
+          largestArea = area;
+        }
+        if (largest) return largest;
         await sleep(500);
       }
       return null;
@@ -2829,6 +3085,7 @@
         return false;
       }
       try {
+        keepQueueMuted();
         const promise = video.play();
         if (promise && typeof promise.then === 'function') await promise;
         return !video.paused;
@@ -2838,79 +3095,46 @@
       }
     }
 
-    async function ensureTargetSpeed() {
-      if (!video) return false;
-      if (Math.abs(video.playbackRate - targetSpeed) < 0.01) {
-        state.speed = targetSpeed;
-        return true;
-      }
-
-      for (let attempt = 0; attempt < 20; attempt++) {
-        applyTargetSpeedEvents();
-        await sleep(400);
-        if (Math.abs(video.playbackRate - targetSpeed) < 0.01) {
-          state.speed = targetSpeed;
-          saveWorkerState();
-          return true;
-        }
-      }
-
-      speedFailures += 1;
-      state.speed = video.playbackRate || 1;
-      saveWorkerState();
-      return false;
+    function canSelectSpeed() {
+      return video && !video.paused && !video.ended && !stopped && state.running &&
+        !state.userPaused && !attentionPaused && !finishing && state.status === 'watching' && isPageActive();
     }
 
-    function applyTargetSpeedEvents() {
-      const button = document.querySelector('xt-speedbutton');
-      if (!button) return;
-      const list = button.querySelector('ul');
-      if (!list) return;
-
-      let option = button.querySelector('li[data-ykt-speed-option="1"]');
-      if (!option) {
-        option = button.querySelector('li[data-speed="2"]')
-          || button.querySelector('li[data-speed="1"]')
-          || button.querySelector('li');
+    function ensureTargetSpeed() {
+      if (!speedAttempt) {
+        speedAttempt = switchSpeed().finally(() => { speedAttempt = null; });
       }
-      if (!option) return;
+      return speedAttempt;
+    }
 
-      option.setAttribute('data-ykt-speed-option', '1');
-      option.setAttribute('data-speed', String(targetSpeed));
-      option.setAttribute('keyt', targetSpeed.toFixed(2));
-      option.textContent = `${targetSpeed.toFixed(2)}X`;
-      option.classList.remove('xt_video_player_common_active');
-
-      try {
-        button.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 1000, clientY: 400 }));
-        button.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 1040, clientY: 350 }));
-        option.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-      } catch (_) {}
-
-      if (!video || Math.abs(video.playbackRate - targetSpeed) >= 0.01) {
-        const $ = window.jQuery;
-        if ($) {
-          try {
-            const $button = $('xt-speedbutton');
-            $button.trigger($.Event('mouseover', { clientX: 1000, clientY: 400 }));
-            $button.trigger($.Event('mousemove', { clientX: 1040, clientY: 350 }));
-            $(option).trigger('click');
-          } catch (_) {}
+    async function switchSpeed() {
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        if (!canSelectSpeed()) return false;
+        if (Math.abs(video.playbackRate - targetSpeed) < 0.01) return true;
+        try {
+          speedControlResult = selectPlayerSpeed(video, targetSpeed, attempt % 2 === 0);
+        } catch (_) {
+          speedControlResult = 'activation-error';
+          break;
         }
+        await sleep(400);
       }
+      if (!canSelectSpeed()) return false;
+      const switched = Math.abs(video.playbackRate - targetSpeed) < 0.01;
+      speedFailed = !switched;
+      speedFailures = switched ? 0 : speedFailures + 1;
+      if (!switched && speedFailures === 1) {
+        console.info('[雨课堂视频队列] 切速诊断', { attempt: speedControlResult, actual: video.playbackRate, target: targetSpeed });
+      }
+      onRateChange();
+      return switched;
     }
 
     function startSpeedGuard() {
       clearInterval(speedTimer);
-      speedTimer = setInterval(async () => {
-        if (stopped || !state.running || state.userPaused || !video) return;
-        if (Math.abs(video.playbackRate - targetSpeed) > 0.01 && speedFailures < 5) {
-          const ok = await ensureTargetSpeed();
-          if (!ok) {
-            state.speed = video.playbackRate || 1;
-            saveWorkerState();
-            updateWorkerUi();
-          }
+      speedTimer = setInterval(() => {
+        if (canSelectSpeed() && Math.abs(video.playbackRate - targetSpeed) >= 0.01 && speedFailures < 5) {
+          ensureTargetSpeed().catch(handleFatalError);
         }
       }, 15000);
     }
@@ -2983,6 +3207,10 @@
 
     function completeCurrent(serverProgress, playedToEnd) {
       if (stopped) return;
+      if (!hasActiveWorkerQueue()) {
+        stopByExternalRequest();
+        return;
+      }
 
       const current = state.queue[state.index];
       if (current) {
@@ -3002,13 +3230,14 @@
         state.currentTitle = state.queue[nextIndex].label;
         state.currentTime = 0;
         state.duration = 0;
+        state.speed = null;
         state.serverProgress = 0;
         state.heartbeatAt = Date.now();
         saveState(state);
         updateWorkerUi();
         setWorkerMessage(`已完成，正在打开下一条：${state.queue[nextIndex].title}`, 'ok');
         setTimeout(() => {
-          location.replace(withWorkerHash(state.queue[nextIndex].url));
+          if (!stopped && hasActiveWorkerQueue()) location.replace(withWorkerHash(state.queue[nextIndex].url));
         }, 1600);
         return;
       }
@@ -3027,7 +3256,12 @@
       }
       clearTimeout(checkTimer);
       updateWorkerUi();
-      setWorkerMessage('队列已完成：所有待看视频都已处理。', 'ok');
+      setWorkerMessage('本次选中的视频已全部播放。', 'ok');
+    }
+
+    function hasActiveWorkerQueue() {
+      const latest = loadState(videoPage.classroomId);
+      return latest?.running && latest.createdAt === state.createdAt && latest.index === state.index;
     }
 
     function startHeartbeat() {
@@ -3035,8 +3269,7 @@
       heartbeatTimer = setInterval(() => {
         if (stopped) return;
 
-        const fresh = loadState(videoPage.classroomId);
-        if (!fresh || !fresh.running) {
+        if (!hasActiveWorkerQueue()) {
           stopByExternalRequest();
           return;
         }
@@ -3064,11 +3297,6 @@
           state.status = 'watching';
         }
 
-        const latest = loadState(videoPage.classroomId);
-        if (!latest || !latest.running) {
-          stopByExternalRequest();
-          return;
-        }
         saveState(state);
         updateWorkerUi();
       }, HEARTBEAT_MS);
@@ -3076,11 +3304,18 @@
 
     function startUiTicker() {
       clearInterval(uiTimer);
-      uiTimer = setInterval(updateWorkerUi, 1000);
+      uiTimer = setInterval(() => {
+        keepQueueMuted();
+        updateWorkerUi();
+      }, 1000);
     }
 
     function saveWorkerState() {
       if (stopped) return;
+      if (!hasActiveWorkerQueue()) {
+        stopByExternalRequest();
+        return;
+      }
       lastStateWrite = Date.now();
       state.heartbeatAt = lastStateWrite;
       state.workerHeartbeatAt = lastStateWrite;
@@ -3098,7 +3333,6 @@
       state.running = false;
       state.status = 'stopped';
       state.userPaused = true;
-      saveState(state);
       internalPause = true;
       if (video) {
         try { video.pause(); } catch (_) {}
@@ -3111,6 +3345,10 @@
 
     function stopQueue() {
       if (stopped) return;
+      if (!hasActiveWorkerQueue()) {
+        stopByExternalRequest();
+        return;
+      }
       stopped = true;
       state.running = false;
       state.status = 'stopped';
@@ -3131,6 +3369,10 @@
 
     function handleFatalError(error) {
       if (stopped) return;
+      if (!hasActiveWorkerQueue()) {
+        stopByExternalRequest();
+        return;
+      }
       state.status = 'error';
       state.running = true;
       state.lastError = truncate(error && error.message ? error.message : error, 160);
@@ -3159,13 +3401,14 @@
       const queuePos = alive ? `第 ${state.index + 1} / ${state.queue.length} 条` : '队列';
 
       ui.refs.qpos.textContent = queuePos;
-      ui.refs.speedLogo.textContent = `${targetSpeed.toFixed(1)}×`;
       ui.refs.title.textContent = item.label;
 
       const localTime = video ? video.currentTime || 0 : state.currentTime || 0;
       const duration = video && Number.isFinite(video.duration) ? video.duration : state.duration || 0;
-      const rate = video && video.playbackRate ? video.playbackRate : state.speed || targetSpeed;
-      const remaining = duration > 0 ? Math.max(0, (duration - localTime) / rate) : null;
+      const rate = video?.playbackRate || 0;
+      const rateText = rate > 0 ? `${rate.toFixed(2)}×` : '';
+      ui.refs.speedLogo.textContent = rateText || '—';
+      const remaining = duration > 0 && rate > 0 ? Math.max(0, (duration - localTime) / rate) : null;
       const serverProgress = Math.max(
         normalizeProgress(state.serverProgress),
         normalizeProgress(state.queue[state.index] && state.queue[state.index].progress),
@@ -3201,9 +3444,14 @@
       ui.refs.fill.style.width = `${Math.round(serverProgress * 100)}%`;
       ui.refs.time.textContent = `本地 ${formatTime(localTime)} / ${formatTime(duration)}`;
       ui.refs.pct.textContent = `平台 ${pct(serverProgress)}`;
-      ui.refs.meta.textContent = remaining == null
-        ? `${Number(rate).toFixed(2)}×`
-        : `${Number(rate).toFixed(2)}× · 预计剩余 ${formatTime(remaining)}`;
+      const playbackInfo = [rateText];
+      if (remaining != null) playbackInfo.push(`预计剩余 ${formatTime(remaining)}`);
+      if (speedFailed) playbackInfo.push(`未能切到 ${targetSpeed.toFixed(2)}×`);
+      if (video && mutePreference() === true) {
+        const muted = audioBeforeMute.size > 0 && Array.from(audioBeforeMute.keys()).every((media) => media.muted || media.volume === 0);
+        playbackInfo.push(muted ? '已静音' : '静音未生效');
+      }
+      ui.refs.meta.textContent = playbackInfo.filter(Boolean).join(' · ');
 
       const pauseButton = ui.refs.pause;
       pauseButton.hidden = !alive || state.status === 'error';
@@ -5600,9 +5848,9 @@
             <div><b data-ref="done">—</b><span>已完成</span></div>
           </div>
           <div class="speedRow">
-            <span>倍速</span>
+            <span>目标倍速</span>
             <b class="speedFixed">2.00×</b>
-            <small>平台上限，超过会被回滚</small>
+            <label class="videoMute"><input type="checkbox" data-ref="muted">静音</label>
           </div>
           <div class="estimate" title="按所选目标倍速、当前进度和每条约 6 秒切换时间估算；未返回时长的视频按平均值估算；不含暂停、缓冲和网络等待">
             <span>预计剩余</span>
@@ -5621,8 +5869,13 @@
             <button class="danger" data-act="stop" data-ref="stop" hidden>停止</button>
           </div>
           <div class="message" data-ref="message" hidden></div>
-          <details class="queueBox" data-ref="queueBox" hidden>
+          <details class="queueBox" data-ref="queueBox" open hidden>
             <summary>待看队列 <span data-ref="queueCount"></span></summary>
+            <div class="queueSelection">
+              <button type="button" data-act="stop" data-ref="editVideos" hidden>停止并编辑</button>
+              <button type="button" data-act="select-videos" data-ref="selectVideos">全选</button>
+              <button type="button" data-act="clear-videos" data-ref="clearVideos">全不选</button>
+            </div>
             <ol class="queueList" data-ref="queueList"></ol>
           </details>
           <div class="hint">会固定在一个新标签页中逐条播放；请保持该标签页前台并聚焦。站点失焦会暂停，脚本不会绕过防挂机检查。</div>
@@ -5656,7 +5909,7 @@
       <style>${panelCss()}</style>
       <section class="panel">
         <div class="header">
-          <div class="brand"><span class="logo accent" data-ref="speedLogo">2.0×</span><span>队列观看中</span><span class="qpos" data-ref="qpos"></span></div>
+          <div class="brand"><span class="logo accent" data-ref="speedLogo">—</span><span>队列观看中</span><span class="qpos" data-ref="qpos"></span></div>
           <button class="iconBtn" data-act="collapse" title="收起">−</button>
         </div>
         <div class="body">
@@ -5665,6 +5918,7 @@
           <div class="track"><div class="fill" data-ref="fill"></div></div>
           <div class="timerow"><span data-ref="time"></span><span data-ref="pct"></span></div>
           <div class="meta" data-ref="meta"></div>
+          <label class="videoMute"><input type="checkbox" data-ref="muted">静音</label>
           <div class="actions">
             <button class="primary" data-act="pause" data-ref="pause">暂停</button>
             <button class="danger" data-act="stop" data-ref="stop">停止队列</button>
@@ -6831,7 +7085,9 @@
       }
       .speedRow > span { color: #91a0b5; font-size: 11px; flex: 0 0 auto; }
       .speedFixed { color: #e8eef8; font-size: 12px; font-weight: 650; }
-      .speedRow small { color: #74849a; font-size: 10px; margin-left: auto; text-align: right; }
+      .videoMute { display: flex; align-items: center; gap: 5px; margin-top: 8px; color: #b6c4d8; font-size: 12px; cursor: pointer; }
+      .speedRow .videoMute { margin: 0 0 0 auto; }
+      .logo[data-ref="speedLogo"] { width: auto; min-width: 24px; padding: 0 4px; }
       .estimate {
         display: flex; align-items: baseline; gap: 8px;
         padding: 8px 10px; margin-bottom: 9px;
@@ -6882,6 +7138,8 @@
       .manualLink { color: #bcd4ff; margin-left: 6px; text-decoration: underline; }
       .queueBox { margin-top: 10px; border-top: 1px solid rgba(255,255,255,.07); padding-top: 8px; }
       .queueBox summary { cursor: pointer; color: #aab7cc; font-size: 12px; user-select: none; }
+      .queueSelection { display: flex; gap: 6px; margin-top: 8px; }
+      .queueSelection button { padding: 4px 9px; }
       .queueList { list-style: none; margin: 7px 0 0; padding: 0; max-height: 220px; overflow: auto; }
       .queueList li {
         display: flex; align-items: flex-start; gap: 8px; padding: 6px 4px;
@@ -6893,6 +7151,8 @@
       .courseExamInfo { flex: 1; min-width: 0; overflow-wrap: anywhere; }
       .queueList li.current { background: rgba(79,140,255,.09); border-radius: 6px; }
       .queueList li.done { opacity: .55; }
+      .videoChoice { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+      .videoChoice input { flex: 0 0 auto; margin: 0; accent-color: #4f8cff; }
       .idx { width: 17px; flex: 0 0 auto; color: #718096; font-size: 10px; text-align: right; padding-top: 1px; }
       .itemText { flex: 1; min-width: 0; display: flex; flex-direction: column; }
       .itemTitle { color: #e8eef8; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

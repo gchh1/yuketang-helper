@@ -1,0 +1,10 @@
+{
+  "name": "yuketang-video-speed-check",
+  "private": true,
+  "scripts": {
+    "start": "node check.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0"
+  }
+}
